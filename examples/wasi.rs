@@ -31,7 +31,9 @@ async fn main() {
             .unwrap();
 
     let context = Arc::new(Context::default());
+    let engine = context.store().engine().clone();
     let mut wasi_env = WasiEnv::builder("count_vowels")
+        .engine(engine)
         .finalize(&mut context.store())
         .unwrap();
 

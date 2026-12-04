@@ -1,6 +1,8 @@
 mod context;
 mod function;
+mod limits;
 mod plugin;
+mod timeout;
 mod wasm_input;
 
 pub use context::{Context, ContextSettings};

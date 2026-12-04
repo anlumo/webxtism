@@ -3,11 +3,11 @@ use std::sync::Arc;
 use extism_convert::{FromBytes, FromBytesOwned, MemoryHandle, ToBytes};
 use thiserror::Error;
 use wasmer::{
-    AsStoreMut, AsStoreRef, FunctionEnvMut, Instance, Memory, MemoryAccessError, MemoryType,
-    RuntimeError,
+    AsStoreMut, AsStoreRef, FunctionEnvMut, Instance, InstantiationError, Memory,
+    MemoryAccessError, RuntimeError,
 };
 
-use crate::{Context, EXTISM_ENV_MODULE};
+use crate::Context;
 
 use super::{PluginIdentifier, PluginMetadata};
 
@@ -24,30 +24,22 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    pub(super) fn new(context: &Arc<Context>, id: usize) -> Self {
+    #[allow(clippy::result_large_err)]
+    pub(super) fn new(context: &Arc<Context>, id: usize) -> Result<Self, InstantiationError> {
         let mut store = context.store.write().unwrap();
-        let memory = Memory::new(&mut store, MemoryType::new(0, None, false)).unwrap();
-        let runtime = Instance::new(
-            &mut store,
-            &context.runtime,
-            &wasmer::imports! {
-                EXTISM_ENV_MODULE => {
-                    "memory" => memory,
-                }
-            },
-        )
-        .unwrap();
+        // The kernel defines its own memory and has no imports.
+        let runtime = Instance::new(&mut store, &context.runtime, &wasmer::imports! {})?;
 
         #[cfg(target_arch = "wasm32")]
         {
             THREAD_LOCAL_MAP.with(|map| {
                 map.borrow_mut().insert(id, runtime);
             });
-            Self { id }
+            Ok(Self { id })
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Self { id, runtime }
+            Ok(Self { id, runtime })
         }
     }
 
@@ -193,9 +185,18 @@ impl Kernel {
         store: impl AsStoreRef,
         handle: MemoryHandle,
     ) -> Result<Vec<u8>, KernelError> {
+        // Handles can come from the guest (e.g. via `output_set`), so validate
+        // the range instead of trusting it.
+        let end = handle
+            .offset
+            .checked_add(handle.length)
+            .ok_or(MemoryAccessError::Overflow)?;
         self.with_runtime(|runtime| {
             let mem = runtime.exports.get_memory("memory")?.view(&store);
-            mem.copy_range_to_vec(handle.offset..(handle.length + handle.offset))
+            if end > mem.data_size() {
+                return Err(MemoryAccessError::HeapOutOfBounds.into());
+            }
+            mem.copy_range_to_vec(handle.offset..end)
                 .map_err(|e| e.into())
         })
         .ok_or(KernelError::RuntimeNotFound)?
@@ -268,6 +269,51 @@ impl Kernel {
             })
             .ok_or(KernelError::RuntimeNotFound)??;
         Ok(MemoryHandle { offset, length })
+    }
+
+    /// Reset the kernel: invalidates all Extism memory and clears input,
+    /// output and error.
+    pub fn reset(&self, mut store: impl AsStoreMut) -> Result<(), KernelError> {
+        self.with_runtime(|runtime| {
+            runtime
+                .exports
+                .get_typed_function::<(), ()>(&store, "reset")?
+                .call(&mut store)
+                .map_err(|e| e.into())
+        })
+        .ok_or(KernelError::RuntimeNotFound)?
+    }
+
+    /// Clear the error message set by the guest.
+    pub fn clear_error(&self, mut store: impl AsStoreMut) -> Result<(), KernelError> {
+        self.with_runtime(|runtime| {
+            runtime
+                .exports
+                .get_typed_function::<i64, ()>(&store, "error_set")?
+                .call(&mut store, 0)
+                .map_err(|e| e.into())
+        })
+        .ok_or(KernelError::RuntimeNotFound)?
+    }
+
+    /// Get the error message the guest set via `error_set`, if any.
+    pub fn get_error(&self, mut store: impl AsStoreMut) -> Result<Option<String>, KernelError> {
+        let offset = self
+            .with_runtime::<Result<_, KernelError>>(|runtime| {
+                Ok(runtime
+                    .exports
+                    .get_typed_function::<(), i64>(&store, "error_get")?
+                    .call(&mut store)? as u64)
+            })
+            .ok_or(KernelError::RuntimeNotFound)??;
+        if offset == 0 {
+            return Ok(None);
+        }
+        let Some(handle) = self.memory_handle(&mut store, offset) else {
+            return Ok(None);
+        };
+        let bytes = self.memory_bytes(&store, handle)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub fn get_input(&self, mut store: impl AsStoreMut) -> Result<MemoryHandle, KernelError> {
@@ -473,7 +519,7 @@ impl Kernel {
         mut env: FunctionEnvMut<(Arc<Self>, Arc<PluginMetadata<ID>>)>,
         key: i64,
         value: i64,
-    ) {
+    ) -> Result<(), RuntimeError> {
         let ((context, metadata), mut store) = env.data_and_store_mut();
         let span = tracing::span!(
             tracing::Level::TRACE,
@@ -482,52 +528,62 @@ impl Kernel {
         );
         let _enter = span.enter();
 
-        let Some(key_handle) = context.memory_handle(&mut store, key as _) else {
-            tracing::warn!("Memory handle not found: {key}");
-            let Some(value_handle) = context.memory_handle(&mut store, value as _) else {
-                tracing::warn!("Memory handle not found: {value}");
-                return;
-            };
-            if let Err(err) = context.memory_free(&mut store, value_handle) {
-                tracing::error!("Failed freeing extism memory: {err:?}");
+        // Offset 0 is the null handle, i.e. the empty string.
+        let key_handle = context.memory_handle(&mut store, key as u64);
+        let value_handle = if value == 0 {
+            None
+        } else {
+            context.memory_handle(&mut store, value as u64)
+        };
+
+        let result = (|| {
+            if metadata.max_var_bytes == 0 {
+                return Err("Vars are disabled by this host".to_owned());
             }
-            return;
-        };
-        let Some(value_handle) = context.memory_handle(&mut store, value as _) else {
-            tracing::warn!("Memory handle not found: {value}");
-            return;
-        };
-        let key = match context.memory_string(&mut store, key_handle) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::error!("Memory access error: {err}");
-                if let Err(err) = context.memory_free(&mut store, value_handle) {
+            let key_handle = key_handle.ok_or_else(|| format!("Invalid var key handle: {key}"))?;
+            let key = context
+                .memory_string(&store, key_handle)
+                .map_err(|err| format!("Failed to read var key: {err}"))?;
+            if value == 0 {
+                metadata.vars.remove_var(&key);
+                return Ok(());
+            }
+            let value_handle =
+                value_handle.ok_or_else(|| format!("Invalid var value handle: {value}"))?;
+
+            let replaced = metadata
+                .vars
+                .get_var(&key)
+                .map_or(0, |old| key.len() + old.len());
+            let size = metadata
+                .vars
+                .total_size()
+                .saturating_sub(replaced)
+                .saturating_add(key.len())
+                .saturating_add(value_handle.length as usize);
+            if size as u64 > metadata.max_var_bytes {
+                return Err("Variable store is full".to_owned());
+            }
+
+            let value = context
+                .memory_bytes(&store, value_handle)
+                .map_err(|err| format!("Failed to read var value: {err}"))?;
+            metadata.vars.set_var(key, value);
+            Ok(())
+        })();
+
+        for handle in [key_handle, value_handle].into_iter().flatten() {
+            if handle.offset != 0 {
+                if let Err(err) = context.memory_free(&mut store, handle) {
                     tracing::error!("Failed freeing extism memory: {err:?}");
                 }
-                return;
             }
-        };
-        if let Err(err) = context.memory_free(&mut store, key_handle) {
-            tracing::error!("Failed freeing extism memory: {err:?}");
         }
 
-        let Some(value_handle) = context.memory_handle(&mut store, value as _) else {
-            tracing::warn!("Memory handle not found: {key}");
-            return;
-        };
-        let value = match context.memory_bytes(&mut store, value_handle) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::error!("Memory access error: {err}");
-                return;
-            }
-        };
-
-        if let Err(err) = context.memory_free(store, value_handle) {
-            tracing::error!("Failed freeing extism memory: {err:?}");
-        }
-
-        metadata.vars.set_var(key, value);
+        result.map_err(|err| {
+            tracing::warn!("{err}");
+            RuntimeError::new(err)
+        })
     }
 
     /// Make an HTTP request
@@ -536,30 +592,50 @@ impl Kernel {
     /// **Note**: this function takes ownership of the handles passed in
     /// the caller should not `free` these values, the result will need to
     /// be freed.
+    ///
+    /// HTTP is not supported by this runtime, so this always traps (like
+    /// upstream Extism does when HTTP is disabled).
     pub(super) fn http_request<ID: PluginIdentifier>(
-        _env: FunctionEnvMut<(Arc<Self>, Arc<PluginMetadata<ID>>)>,
-        _url: i64,
-        _body: i64,
-    ) -> i64 {
-        todo!()
+        mut env: FunctionEnvMut<(Arc<Self>, Arc<PluginMetadata<ID>>)>,
+        request: i64,
+        body: i64,
+    ) -> Result<i64, RuntimeError> {
+        let ((context, metadata), mut store) = env.data_and_store_mut();
+        for offset in [request, body] {
+            if offset == 0 {
+                continue;
+            }
+            if let Some(handle) = context.memory_handle(&mut store, offset as u64) {
+                if let Err(err) = context.memory_free(&mut store, handle) {
+                    tracing::error!("Failed freeing extism memory: {err:?}");
+                }
+            }
+        }
+        tracing::warn!(
+            plugin = metadata.id.as_ref(),
+            "Plugin attempted an HTTP request, which is not supported"
+        );
+        Err(RuntimeError::new(
+            "http_request is not supported by this host",
+        ))
     }
 
     /// Get the status code of the last HTTP request
     /// Params: none
     /// Returns: i32 (status code)
-    pub(super) fn http_status_code<ID: PluginIdentifier>(
-        _env: FunctionEnvMut<(Arc<Self>, Arc<PluginMetadata<ID>>)>,
-    ) -> i64 {
-        todo!()
+    ///
+    /// Always 0, since no HTTP request can ever have been made.
+    pub(super) fn http_status_code() -> i32 {
+        0
     }
 
     /// Get the HTTP response headers from the last HTTP request
     /// Params: none
     /// Returns: i64 (offset)
-    pub(super) fn http_headers<ID: PluginIdentifier>(
-        _env: FunctionEnvMut<(Arc<Self>, Arc<PluginMetadata<ID>>)>,
-    ) -> i64 {
-        todo!()
+    ///
+    /// Always 0 (no headers), since no HTTP request can ever have been made.
+    pub(super) fn http_headers() -> i64 {
+        0
     }
 }
 

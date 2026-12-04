@@ -1,7 +1,8 @@
 use std::{
     collections::BTreeMap,
     str::FromStr,
-    sync::{atomic::AtomicUsize, Arc, Weak},
+    sync::{atomic::AtomicUsize, Arc},
+    time::Duration,
 };
 
 use extism_convert::{FromBytesOwned, ToBytes};
@@ -18,13 +19,20 @@ use wasmer::{
 pub mod kernel;
 pub mod vars;
 
-use crate::{function::HostExportBuilderWithFunction, Context, WasmInput, EXTISM_ENV_MODULE};
+use crate::{
+    function::HostExportBuilderWithFunction,
+    timeout::{self, TimeoutGuard},
+    Context, WasmInput, EXTISM_ENV_MODULE,
+};
 use kernel::Kernel;
 
 pub trait PluginIdentifier: AsRef<str> + Send + Sync + 'static {}
 impl<T> PluginIdentifier for T where T: AsRef<str> + Send + Sync + 'static {}
 
 const DEFAULT_MODULE_NAME: &str = "main";
+
+/// Default for the manifest's `memory.max_var_bytes` (same as upstream Extism).
+const DEFAULT_MAX_VAR_BYTES: u64 = 1024 * 1024;
 
 static PLUGIN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -40,15 +48,47 @@ fn new_plugin_id() -> usize {
 pub struct Plugin<ID> {
     #[allow(unused)]
     id: usize,
-    context: Weak<Context>,
     modules: BTreeMap<String, Module>,
     metadata: Arc<PluginMetadata<ID>>,
     kernel: Arc<Kernel>,
     #[cfg(not(target_arch = "wasm32"))]
     instances: std::sync::OnceLock<BTreeMap<String, Instance>>,
+    timeout: Option<Duration>,
+    interrupter: Option<timeout::Interrupter>,
+    store_key: usize,
+}
+
+/// Limits requested by a manifest.
+#[derive(Default)]
+struct ManifestLimits {
+    timeout: Option<Duration>,
+    max_pages: Option<u32>,
+    max_var_bytes: Option<u64>,
+}
+
+impl ManifestLimits {
+    fn from_manifest(manifest: &Manifest) -> Self {
+        Self {
+            timeout: manifest.timeout_ms.map(Duration::from_millis),
+            max_pages: manifest.memory.max_pages,
+            max_var_bytes: manifest.memory.max_var_bytes,
+        }
+    }
 }
 
 impl<ID: PluginIdentifier> Plugin<ID> {
+    /// Load and instantiate a plugin.
+    ///
+    /// Limits: the plugin's wall-clock timeout is the manifest's `timeout_ms`,
+    /// falling back to [`crate::ContextSettings`]'s `timeout`. It applies to
+    /// instantiation (including start functions) and to every call. The
+    /// maximum size of each linear memory is the smaller of the manifest's
+    /// `memory.max_pages` and the context's `max_memory_pages`. Variables are
+    /// limited to the manifest's `memory.max_var_bytes` (1 MiB by default, 0
+    /// disables them). Requesting a limit that cannot be enforced on this
+    /// platform fails with [`PluginLoadError::UnsupportedLimit`].
+    ///
+    /// HTTP requests from the plugin are not supported and trap.
     pub async fn new<'a>(
         context: &Arc<Context>,
         id: ID,
@@ -58,9 +98,8 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         #[cfg(feature = "wasix")] mut wasix: Option<&mut wasmer_wasix::WasiFunctionEnv>,
     ) -> Result<Arc<Self>, PluginLoadError> {
         let plugin_id = new_plugin_id();
-        let kernel = Arc::new(Kernel::new(context, plugin_id));
 
-        let (modules, metadata) = match input.into() {
+        let (modules, config, limits) = match input.into() {
             WasmInput::Data(data) => {
                 let store = context.store.read().unwrap();
                 let mut module = Module::new(&store, data)?;
@@ -68,24 +107,19 @@ impl<ID: PluginIdentifier> Plugin<ID> {
 
                 (
                     BTreeMap::from([(DEFAULT_MODULE_NAME.to_owned(), module)]),
-                    Arc::new(PluginMetadata {
-                        id,
-                        config: Default::default(),
-                        vars: Arc::new(vars),
-                    }),
+                    Default::default(),
+                    ManifestLimits::default(),
                 )
             }
-            WasmInput::Manifest(manifest) => (
-                Self::load_manifest(context, &manifest).await?,
-                Arc::new(PluginMetadata {
-                    id,
-                    config: match manifest {
-                        std::borrow::Cow::Borrowed(manifest) => manifest.config.clone(),
-                        std::borrow::Cow::Owned(manifest) => manifest.config,
-                    },
-                    vars: Arc::new(vars),
-                }),
-            ),
+            WasmInput::Manifest(manifest) => {
+                let modules = Self::load_manifest(context, &manifest).await?;
+                let limits = ManifestLimits::from_manifest(&manifest);
+                let config = match manifest {
+                    std::borrow::Cow::Borrowed(manifest) => manifest.config.clone(),
+                    std::borrow::Cow::Owned(manifest) => manifest.config,
+                };
+                (modules, config, limits)
+            }
             WasmInput::Modules(modules) => (
                 modules
                     .into_iter()
@@ -96,29 +130,90 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                         )
                     })
                     .collect(),
-                Arc::new(PluginMetadata {
-                    id,
-                    config: Default::default(),
-                    vars: Arc::new(vars),
-                }),
+                Default::default(),
+                ManifestLimits::default(),
             ),
         };
+
+        let timeout = limits.timeout.or(context.timeout);
+        if timeout.is_some() && context.interrupter.is_none() {
+            return Err(PluginLoadError::UnsupportedLimit("timeout"));
+        }
+        let memory_limited = limits.max_pages.is_some() || context.max_memory_pages.is_some();
+        if memory_limited {
+            if !context.supports_memory_limits() {
+                return Err(PluginLoadError::UnsupportedLimit("memory limit"));
+            }
+            // Limits apply per memory, so a module with several memories could
+            // use a multiple of the limit. Extism plugins use a single memory.
+            #[cfg(not(target_arch = "wasm32"))]
+            for (name, module) in &modules {
+                if module.info().memories.len() > 1 {
+                    return Err(PluginInstantiationError::MultipleMemories(name.clone()).into());
+                }
+            }
+        }
+        let metadata = Arc::new(PluginMetadata {
+            id,
+            config,
+            vars: Arc::new(vars),
+            max_var_bytes: limits.max_var_bytes.unwrap_or(DEFAULT_MAX_VAR_BYTES),
+        });
+
+        // Everything below may run guest code (start functions, WASI
+        // initialization) and creates the linear memories.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _memory_limit = crate::limits::MemoryLimitScope::enter(limits.max_pages);
+        let guard = TimeoutGuard::arm(context.store_key, context.interrupter.as_ref(), timeout);
+        let result = Self::instantiate(
+            context,
+            plugin_id,
+            modules,
+            metadata,
+            timeout,
+            imports,
+            #[cfg(feature = "wasix")]
+            &mut wasix,
+        );
+        if guard.finish() && result.is_err() {
+            return Err(PluginLoadError::Timeout);
+        }
+        result
+    }
+
+    fn instantiate(
+        context: &Arc<Context>,
+        plugin_id: usize,
+        modules: BTreeMap<String, Module>,
+        metadata: Arc<PluginMetadata<ID>>,
+        timeout: Option<Duration>,
+        imports: impl IntoIterator<Item = HostExportBuilderWithFunction<ID>>,
+        #[cfg(feature = "wasix")] wasix: &mut Option<&mut wasmer_wasix::WasiFunctionEnv>,
+    ) -> Result<Arc<Self>, PluginLoadError> {
+        let kernel = Arc::new(
+            Kernel::new(context, plugin_id).map_err(PluginInstantiationError::Wasmer)?,
+        );
+
         #[cfg(target_arch = "wasm32")]
         let instance = Arc::new(Self {
             id: plugin_id,
-            context: Arc::downgrade(context),
             modules,
             metadata,
             kernel,
+            timeout,
+            interrupter: context.interrupter.clone(),
+            store_key: context.store_key,
         });
         #[cfg(not(target_arch = "wasm32"))]
         let instance = Arc::new(Self {
             id: plugin_id,
-            context: Arc::downgrade(context),
             modules,
             metadata,
             kernel,
             instances: std::sync::OnceLock::new(),
+            timeout,
+            interrupter: context.interrupter.clone(),
+            store_key: context.store_key,
         });
 
         let external_imports = imports
@@ -146,7 +241,7 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                 &instance.modules,
                 &external_imports,
                 &[],
-                &mut wasix,
+                wasix,
             )?;
             #[cfg(not(feature = "wasix"))]
             Self::instantiate_module(
@@ -218,10 +313,6 @@ impl<ID: PluginIdentifier> Plugin<ID> {
             wasix,
         )
         .await?)
-    }
-
-    pub fn context(&self) -> Option<Arc<Context>> {
-        self.context.upgrade().as_ref().cloned()
     }
 
     pub fn kernel(&self) -> &Arc<Kernel> {
@@ -463,21 +554,38 @@ impl<ID: PluginIdentifier> Plugin<ID> {
 
     // MARK: Call functions
 
-    pub fn call_in_out<'i, IN: ToBytes<'i>, OUT: FromBytesOwned>(
+    /// Run the export `name` with `input`, following the Extism calling
+    /// convention: the kernel is reset, the input is stored, and the export
+    /// (`() -> i32`) is called. A nonzero return code, or an error message set
+    /// by the guest, results in [`PluginRunError::Guest`]. The call is subject
+    /// to the plugin's timeout.
+    fn invoke<'i>(
         &self,
-        mut store: impl AsStoreMut,
+        store: &mut impl AsStoreMut,
         name: &str,
-        arg: IN,
-    ) -> Result<OUT, PluginRunError> {
-        let handle = self.kernel.memory_new(&mut store, arg)?;
-        if let Err(err) = self.kernel.set_input(&mut store, handle) {
-            if self.kernel.memory_free(&mut store, handle).is_err() {
-                tracing::error!("Failed to free memory {}", handle.offset);
-            }
-            return Err(err.into());
+        input: impl ToBytes<'i>,
+    ) -> Result<(), PluginRunError> {
+        let guard = TimeoutGuard::arm(self.store_key, self.interrupter.as_ref(), self.timeout);
+        let result = self.invoke_unguarded(store, name, input);
+        if guard.finish() && result.is_err() {
+            return Err(PluginRunError::Timeout);
         }
+        result
+    }
 
-        let err_handle = self.with_instances(|instances| {
+    fn invoke_unguarded<'i>(
+        &self,
+        store: &mut impl AsStoreMut,
+        name: &str,
+        input: impl ToBytes<'i>,
+    ) -> Result<(), PluginRunError> {
+        let kernel = &self.kernel;
+        kernel.reset(&mut *store)?;
+        kernel.clear_error(&mut *store)?;
+        let handle = kernel.memory_new(&mut *store, input)?;
+        kernel.set_input(&mut *store, handle)?;
+
+        let code = self.with_instances(|instances| {
             let Some(instance) = instances.get(DEFAULT_MODULE_NAME) else {
                 tracing::event!(
                     Level::ERROR,
@@ -487,27 +595,35 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                 return Err(PluginRunError::NoMainModule);
             };
 
-            let err_handle = {
-                instance
-                    .exports
-                    .get_typed_function::<(), i32>(&store, name)?
-                    .call(&mut store)?
-            };
-            Ok(err_handle)
+            Ok(instance
+                .exports
+                .get_typed_function::<(), i32>(&*store, name)?
+                .call(&mut *store)?)
         })??;
 
-        if err_handle != 0 {
-            todo!()
+        let message = kernel.get_error(&mut *store).unwrap_or_else(|err| {
+            tracing::error!("Failed to read the plugin's error message: {err}");
+            None
+        });
+        if code != 0 || message.is_some() {
+            return Err(PluginRunError::Guest { code, message });
         }
+        Ok(())
+    }
 
-        let output_handle = self.kernel.get_output(&mut store)?;
-        let output: OUT = self.kernel.memory_get(&mut store, output_handle)?;
+    fn output<OUT: FromBytesOwned>(&self, store: &mut impl AsStoreMut) -> Result<OUT, PluginRunError> {
+        let output_handle = self.kernel.get_output(&mut *store)?;
+        Ok(self.kernel.memory_get(&mut *store, output_handle)?)
+    }
 
-        if self.kernel.memory_free(&mut store, output_handle).is_err() {
-            tracing::error!("Failed to free memory {}", output_handle.offset);
-        }
-
-        Ok(output)
+    pub fn call_in_out<'i, IN: ToBytes<'i>, OUT: FromBytesOwned>(
+        &self,
+        mut store: impl AsStoreMut,
+        name: &str,
+        arg: IN,
+    ) -> Result<OUT, PluginRunError> {
+        self.invoke(&mut store, name, arg)?;
+        self.output(&mut store)
     }
 
     pub fn call_in<'i, IN: ToBytes<'i>>(
@@ -516,33 +632,7 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         name: &str,
         arg: IN,
     ) -> Result<(), PluginRunError> {
-        let handle = self.kernel.memory_new(&mut store, arg)?;
-
-        let err_handle = self.with_instances(|instances| {
-            let Some(instance) = instances.get(DEFAULT_MODULE_NAME) else {
-                tracing::event!(
-                    Level::ERROR,
-                    "No main module: {:?}",
-                    instances.keys().collect::<Vec<_>>()
-                );
-                return Err(PluginRunError::NoMainModule);
-            };
-
-            self.kernel.set_input(&mut store, handle)?;
-
-            let err_handle = instance
-                .exports
-                .get_typed_function::<(), i32>(&store, name)?
-                .call(&mut store)?;
-
-            Ok(err_handle)
-        })??;
-
-        if err_handle != 0 {
-            todo!()
-        }
-
-        Ok(())
+        self.invoke(&mut store, name, arg)
     }
 
     pub fn call_out<OUT: FromBytesOwned>(
@@ -550,55 +640,12 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         mut store: impl AsStoreMut,
         name: &str,
     ) -> Result<OUT, PluginRunError> {
-        let err_handle = self.with_instances(|instances| {
-            let Some(instance) = instances.get(DEFAULT_MODULE_NAME) else {
-                tracing::event!(
-                    Level::ERROR,
-                    "No main module: {:?}",
-                    instances.keys().collect::<Vec<_>>()
-                );
-                return Err(PluginRunError::NoMainModule);
-            };
-            let err_handle = instance
-                .exports
-                .get_typed_function::<(), i32>(&store, name)?
-                .call(&mut store)?;
-
-            Ok(err_handle)
-        })??;
-
-        if err_handle != 0 {
-            todo!()
-        }
-
-        let output_handle = self.kernel.get_output(&mut store)?;
-        let output: OUT = self.kernel.memory_get(&mut store, output_handle)?;
-
-        if self.kernel.memory_free(&mut store, output_handle).is_err() {
-            tracing::error!("Failed to free memory {}", output_handle.offset);
-        }
-
-        Ok(output)
+        self.invoke(&mut store, name, &[][..])?;
+        self.output(&mut store)
     }
 
     pub fn call(&self, mut store: impl AsStoreMut, name: &str) -> Result<(), PluginRunError> {
-        let err_handle = self.with_instances(|instances| {
-            let Some(instance) = instances.get(DEFAULT_MODULE_NAME) else {
-                return Err(PluginRunError::NoMainModule);
-            };
-            let err_handle = instance
-                .exports
-                .get_typed_function::<(), i32>(&store, name)?
-                .call(&mut store)?;
-
-            Ok(err_handle)
-        })??;
-
-        if err_handle != 0 {
-            todo!()
-        }
-
-        Ok(())
+        self.invoke(&mut store, name, &[][..])
     }
 
     // MARK: Runtime
@@ -692,19 +739,11 @@ impl<ID: PluginIdentifier> Plugin<ID> {
             ),
             (
                 "http_status_code",
-                Extern::Function(Function::new_typed_with_env(
-                    &mut store,
-                    &function_env,
-                    Kernel::http_status_code,
-                )),
+                Extern::Function(Function::new_typed(&mut store, Kernel::http_status_code)),
             ),
             (
                 "http_headers",
-                Extern::Function(Function::new_typed_with_env(
-                    &mut store,
-                    &function_env,
-                    Kernel::http_headers,
-                )),
+                Extern::Function(Function::new_typed(&mut store, Kernel::http_headers)),
             ),
         ]
         .into_iter()
@@ -766,6 +805,10 @@ pub enum PluginLoadError {
     Instantiation(#[from] PluginInstantiationError),
     #[error("Not supported on the web platform")]
     NotSupportedOnWeb,
+    #[error("Plugin instantiation timed out")]
+    Timeout,
+    #[error("Requested {0} cannot be enforced on this platform")]
+    UnsupportedLimit(&'static str),
 }
 
 impl From<reqwest::header::InvalidHeaderName> for PluginLoadError {
@@ -794,6 +837,8 @@ pub enum PluginInstantiationError {
     CyclicDependency,
     #[error("Incompatible type on namespace {0} extern {1}")]
     IncompatibleType(String, String),
+    #[error("Module {0} has more than one memory, which is not allowed with memory limits")]
+    MultipleMemories(String),
     #[error("Memory: {0}")]
     Memory(#[from] wasmer::MemoryError),
     #[cfg(feature = "wasix")]
@@ -815,6 +860,8 @@ pub struct PluginMetadata<ID> {
     pub id: ID,
     pub config: BTreeMap<String, String>,
     pub vars: Arc<dyn PluginVars>,
+    /// Maximum total size of the plugin's variables in bytes (0 disables them).
+    pub max_var_bytes: u64,
 }
 
 #[derive(Debug, Error)]
@@ -831,6 +878,18 @@ pub enum PluginRunError {
     PluginNotFound,
     #[error("Extism convert: {0}")]
     Extism(#[from] extism_convert::Error),
+    /// The plugin function returned a nonzero code and/or set an error message.
+    #[error("Plugin returned error code {code}{}", fmt_guest_message(.message))]
+    Guest { code: i32, message: Option<String> },
+    #[error("Plugin call timed out")]
+    Timeout,
+}
+
+fn fmt_guest_message(message: &Option<String>) -> String {
+    message
+        .as_deref()
+        .map(|message| format!(": {message}"))
+        .unwrap_or_default()
 }
 
 #[cfg(feature = "serialize")]

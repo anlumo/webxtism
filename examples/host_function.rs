@@ -46,9 +46,7 @@ async fn main() {
         &context,
         "host_function",
         host_function_plugin.as_ref(),
-        [HostExportBuilder::new("hello_world")
-            .namespace("extism:env/user")
-            .function_in_out(hello_world, ())],
+        [HostExportBuilder::new("hello_world").function_in_out(hello_world, ())],
         InMemoryVars::default(),
         #[cfg(feature = "wasix")]
         None,

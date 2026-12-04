@@ -48,17 +48,72 @@ Note that the extism kernel is loaded from github in build.rs, meaning that it n
 ## Usage
 
 ```rust
-use webxtism::{Context, Plugin, PluginIdentifier, WasmInput};
+use std::{sync::Arc, time::Duration};
+use webxtism::{ContextSettings, InMemoryVars, Plugin, WasmInput};
 
-// Create a new context
-let context = Context::<String>::default();
+// Create a new context (one wasmer store), optionally with limits
+let context = Arc::new(
+    ContextSettings::builder()
+        .timeout(Duration::from_secs(5)) // needs the `timeout` feature
+        .max_memory_pages(1024) // 64 MiB per linear memory
+        .build(),
+);
 
 // Load and instantiate a plugin
-let plugin = Plugin::new(&context, "my_plugin", WasmInput::file("path/to/wasm_file.wasm"), &[]).await.unwrap();
+let plugin = Plugin::new(
+    &context,
+    "my_plugin",
+    WasmInput::file("path/to/wasm_file.wasm"),
+    [],
+    InMemoryVars::default(),
+)
+.await
+.unwrap();
 
 // Interact with the plugin
-// ...
+let output: String = plugin
+    .call_in_out(context.store(), "greet", "World")
+    .unwrap();
 ```
+
+A plugin function that returns a nonzero code or sets an error message results in
+`PluginRunError::Guest`, carrying the code and the plugin's error message.
+
+## Limits
+
+Plugins are untrusted code, so webxtism can bound what they consume:
+
+| Limit | Configured via | Availability |
+| --- | --- | --- |
+| Wall-clock timeout per instantiation and per call | `ContextSettings::timeout`, manifest `timeout_ms` (overrides the context) | Native Unix, `timeout` cargo feature (opt-in) |
+| Maximum size of each linear memory (guest memories and the kernel memory) | `ContextSettings::max_memory_pages`, manifest `memory.max_pages` (can only lower it) | Native |
+| Total size of plugin variables | manifest `memory.max_var_bytes` (default 1 MiB, 0 disables vars) | All |
+
+No timeout or memory limit is set by default (the same as upstream Extism). A limit that
+cannot be enforced is never silently ignored: `Plugin::new` fails with
+`PluginLoadError::UnsupportedLimit` instead. Use `context.supports_timeout()` and
+`context.supports_memory_limits()` to check. Limits require wasmer's native (`sys`)
+engine. Contexts using another engine (e.g. V8) cannot enforce them.
+
+**Timeouts** use wasmer's signal-based interrupter, which takes over `SIGUSR1` for the
+whole process as soon as a `Context` is created with the `timeout` feature enabled. Any
+`SIGUSR1` handler installed earlier is replaced, and a `SIGUSR1` not sent by webxtism
+aborts the process. That is why the feature is opt-in. Other limitations:
+
+- Host functions are not interrupted. The timeout takes effect as soon as control
+  returns to the plugin.
+- All plugins of a context share one wasmer store. If a plugin called from a host
+  function (a nested call) times out, the calling plugin's call is aborted as well and
+  also returns `PluginRunError::Timeout`.
+- On the web, the browser runs the plugin's code and nothing can interrupt it.
+
+**Memory limits** cap *each* linear memory separately. Upstream Extism instead uses one
+budget for all memories of a plugin. The Extism kernel's memory (at least 16 pages)
+counts separately from the plugin's own memory. While a memory limit is in effect,
+modules with more than one memory are rejected, so a plugin can't multiply its
+allowance.
+
+HTTP requests from plugins (`http_request`) are not supported and fail the call.
 
 ## Contributing
 
