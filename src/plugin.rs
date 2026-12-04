@@ -277,7 +277,7 @@ impl<ID: PluginIdentifier> Plugin<ID> {
     /// serde_json will not work due to JSON not supporting binary data.
     ///
     /// The deserialized plugin will be instantiated just like with a
-    /// call to [Plugin<ID>::new].
+    /// call to [`Plugin::new`].
     ///
     /// # Errors
     ///
@@ -616,6 +616,12 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         Ok(self.kernel.memory_get(&mut *store, output_handle)?)
     }
 
+    /// Call the plugin function `name` with `arg` as input and return its output.
+    ///
+    /// `store` must be the store of the plugin's [`Context`] (see
+    /// [`Context::store`]). Fails with [`PluginRunError::Guest`] if the plugin
+    /// function reports an error and with [`PluginRunError::Timeout`] if it
+    /// exceeds the plugin's timeout.
     pub fn call_in_out<'i, IN: ToBytes<'i>, OUT: FromBytesOwned>(
         &self,
         mut store: impl AsStoreMut,
@@ -626,6 +632,9 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         self.output(&mut store)
     }
 
+    /// Call the plugin function `name` with `arg` as input, ignoring any output.
+    ///
+    /// See [`Plugin::call_in_out`] for the store and the errors.
     pub fn call_in<'i, IN: ToBytes<'i>>(
         &self,
         mut store: impl AsStoreMut,
@@ -635,6 +644,9 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         self.invoke(&mut store, name, arg)
     }
 
+    /// Call the plugin function `name` without input and return its output.
+    ///
+    /// See [`Plugin::call_in_out`] for the store and the errors.
     pub fn call_out<OUT: FromBytesOwned>(
         &self,
         mut store: impl AsStoreMut,
@@ -644,6 +656,9 @@ impl<ID: PluginIdentifier> Plugin<ID> {
         self.output(&mut store)
     }
 
+    /// Call the plugin function `name` without input, ignoring any output.
+    ///
+    /// See [`Plugin::call_in_out`] for the store and the errors.
     pub fn call(&self, mut store: impl AsStoreMut, name: &str) -> Result<(), PluginRunError> {
         self.invoke(&mut store, name, &[][..])
     }

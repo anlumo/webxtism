@@ -25,6 +25,11 @@ The official implementation uses Wasmtime, while this one uses Wasmer. Switching
 - **Wasm Execution**: Run Wasm modules efficiently using Wasmer.
 - **Plugin System**: Easily load and manage extism plugins from various sources such as files, data, or URLs.
 - **Logging**: Integrated logging support for debugging and information tracking using the [tracing crate](https://github.com/tokio-rs/tracing).
+- **Resource Limits**: Timeouts, memory caps and variable size limits for untrusted plugins (see [Limits](#limits)).
+
+## Threading
+
+A `Context` owns a single wasmer `Store`, which every plugin of that context uses. Since wasmer 7.2, `Store` implements neither `Send` nor `Sync`, so a `Context` cannot leave the thread that created it. Load and call its plugins on that thread. For example, `Plugin::new`'s future is not `Send` and cannot be passed to `tokio::spawn`; use a current-thread runtime or a `LocalSet` instead, or create the `Context` on a dedicated thread. To run plugins on several threads, create one `Context` per thread.
 
 ## Web Support
 
@@ -44,6 +49,13 @@ webxtism = "0.1.0"
 ```
 
 Note that the extism kernel is loaded from github in build.rs, meaning that it needs Internet access during the build!
+
+Cargo features:
+
+- `compiler`, `cranelift` (default): compile Wasm modules at runtime with Cranelift. `llvm` selects the LLVM compiler instead.
+- `serialize` (default): serialize compiled plugins and load them again via `Plugin::deserialize`.
+- `wasix`: run plugins built for WASI/WASIX via `wasmer-wasix`.
+- `timeout`: enables plugin timeouts (native Unix only). This takes over `SIGUSR1` for the whole process; see [Limits](#limits).
 
 ## Usage
 
