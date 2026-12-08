@@ -7,11 +7,14 @@ use crate::timeout;
 
 const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/extism-runtime.wasm"));
 
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct Context {
     pub(crate) store: RwLock<Store>,
     pub(crate) runtime: Module,
     pub(crate) timeout: Option<Duration>,
     pub(crate) max_memory_pages: Option<u32>,
+    pub(crate) fetch_timeout: Duration,
     pub(crate) interrupter: Option<timeout::Interrupter>,
     pub(crate) memory_limits_supported: bool,
     /// Identifies the store for nested-call bookkeeping of timeouts.
@@ -69,6 +72,12 @@ pub struct ContextSettings {
     /// [`Context::supports_memory_limits`].
     #[builder(default, setter(strip_option))]
     max_memory_pages: Option<u32>,
+    /// Time limit for downloading a plugin module referenced by URL in a
+    /// manifest, from connecting until the whole body has been received.
+    ///
+    /// Defaults to 60 seconds.
+    #[builder(default = DEFAULT_FETCH_TIMEOUT)]
+    fetch_timeout: Duration,
 }
 
 impl From<ContextSettings> for Context {
@@ -101,6 +110,7 @@ impl From<ContextSettings> for Context {
             runtime,
             timeout: builder.timeout,
             max_memory_pages: builder.max_memory_pages,
+            fetch_timeout: builder.fetch_timeout,
             interrupter,
             memory_limits_supported: is_sys,
             store_key,

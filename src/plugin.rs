@@ -6,7 +6,7 @@ use std::{
 };
 
 use extism_convert::{FromBytesOwned, ToBytes};
-use extism_manifest::{Manifest, Wasm};
+use extism_manifest::{Manifest, Wasm, WasmMetadata};
 use reqwest::{header::HeaderValue, Method};
 use thiserror::Error;
 use tracing::Level;
@@ -478,6 +478,7 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let data = tokio::fs::read(path).await?;
+                            check_hash(meta, &data)?;
                             let store = context.store.read().unwrap();
                             let mut module = Module::new(&store, data)?;
                             let name = if let Some(name) = &meta.name {
@@ -499,6 +500,7 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                         }
                     }
                     Wasm::Data { data, meta } => {
+                        check_hash(meta, data)?;
                         let store = context.store.read().unwrap();
                         let mut module = Module::new(&store, data)?;
                         let name = if let Some(name) = &meta.name {
@@ -527,10 +529,12 @@ impl<ID: PluginIdentifier> Plugin<ID> {
                                         Ok((name.try_into()?, HeaderValue::from_str(value)?))
                                     })
                                     .collect::<Result<_, PluginLoadError>>()?,
-                            );
+                            )
+                            .timeout(context.fetch_timeout);
                         let response =
                             client.execute(request.build()?).await?.error_for_status()?;
                         let data = response.bytes().await?;
+                        check_hash(meta, &data)?;
 
                         let store = context.store.read().unwrap();
                         let mut module = Module::new(&store, data)?;
@@ -824,6 +828,32 @@ pub enum PluginLoadError {
     Timeout,
     #[error("Requested {0} cannot be enforced on this platform")]
     UnsupportedLimit(&'static str),
+    #[error("Module hash mismatch: expected {expected}, found {actual}")]
+    HashMismatch { expected: String, actual: String },
+}
+
+/// Verifies the SHA-256 hash (hex) a manifest specifies for a module, if any.
+fn check_hash(meta: &WasmMetadata, data: &[u8]) -> Result<(), PluginLoadError> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let Some(expected) = &meta.hash else {
+        return Ok(());
+    };
+    let actual = Sha256::digest(data)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    if actual.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err(PluginLoadError::HashMismatch {
+            expected: expected.clone(),
+            actual,
+        })
+    }
 }
 
 impl From<reqwest::header::InvalidHeaderName> for PluginLoadError {

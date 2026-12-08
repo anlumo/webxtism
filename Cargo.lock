@@ -5165,6 +5165,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_cbor",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
